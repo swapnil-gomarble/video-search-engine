@@ -32,13 +32,21 @@ def _embed(texts: list[str], task_type: str) -> np.ndarray:
         return np.zeros((0, s.embed_dim), dtype=np.float32)
     out: list[list[float]] = []
     for i in range(0, len(texts), EMBED_BATCH):
+        batch = texts[i : i + EMBED_BATCH]
         resp = embed_client().models.embed_content(
             model=s.embed_model,
-            contents=texts[i : i + EMBED_BATCH],
+            # gemini-embedding-2 is multimodal: a plain list of strings is treated as the
+            # parts of ONE input and returns a single embedding. Wrap each text in its own
+            # Content to get one embedding per text.
+            contents=[types.Content(parts=[types.Part(text=t)]) for t in batch],
             config=types.EmbedContentConfig(
                 output_dimensionality=s.embed_dim, task_type=task_type
             ),
         )
+        if len(resp.embeddings) != len(batch):
+            raise RuntimeError(
+                f"embedding count mismatch: sent {len(batch)}, got {len(resp.embeddings)}"
+            )
         out.extend(e.values for e in resp.embeddings)
     arr = np.asarray(out, dtype=np.float32)
     # Truncated (non-3072) outputs are not unit length; normalise for cosine maths.
