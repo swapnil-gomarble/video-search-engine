@@ -233,14 +233,17 @@ POST /search
 
 ## 8. Test strategy
 
+**Principle:** few unit tests, and only on core logic. Most of the effort goes into **integration tests against real infrastructure** (Atlas, Redis, S3, Vertex).
+
 | Level | What | How |
 |---|---|---|
-| Unit | Window maths, merging intervals for hours, tag mapping, query → aggregation pipeline builder, RRF and grouping | `pytest` with no network |
-| Integration | Process the 4 sample videos end to end against Atlas `video_search` and Vertex | Check segment counts and durations against ffprobe; every video reaches `ready` |
-| Retrieval quality | About 8 hand-labelled **golden queries** over the samples (e.g. "folding clothes on bed", `environment=kitchen + action=scrubbing`) with the expected videos and time ranges | Report precision@k and hours error; must not get worse between pipeline versions |
-| UI | Upload → processing → search → seek | Manual browser run; small utility functions tested with Jest |
+| Unit (only core logic) | Interval merging for hours, tag registry matching, ranking fusion and grouping, window maths | `pytest`, no network |
+| Integration: pipeline | Enqueue the 4 sample videos → worker processes them → assert on the stored data | Every video reaches `ready`; segment count and duration match ffprobe; segments have caption, tags and embedding; thumbnails exist in S3; re-running a job doesn't create duplicates; a corrupt file ends up `failed` and on the failed list |
+| Integration: API | Real HTTP calls to the FastAPI app against the processed samples | Presign → upload → complete → video queued; `/tags` hours add up; `/search` filters (AND/OR, same segment), free text and pagination; metrics match an independent recount |
+| Retrieval quality | About 8 hand-labelled **golden queries** over the samples with expected videos and time ranges | Report precision@k and hours error; must not get worse between pipeline versions |
+| UI | Upload → processing → search → seek | Manual browser run |
 
----
+Integration tests use a separate database (`VIDEO_DB=video_search_test`), a separate Redis prefix (`vsearch:test:`) and a `test/` prefix in S3, and they clean up afterwards. Run them with `uv run pytest -m integration`.
 
 ## 9. Build plan
 

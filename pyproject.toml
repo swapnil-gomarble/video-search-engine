@@ -1,0 +1,21 @@
+[project]
+name = "video-search"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[tool.uv.workspace]
+members = ["common", "api", "worker"]
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.8"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.pytest.ini_options]
+markers = ["integration: hits real Atlas/Redis/S3/Vertex (run with -m integration)"]
+addopts = "-m 'not integration'"
