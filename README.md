@@ -228,6 +228,7 @@ POST /search
 - Native visual embeddings alongside caption embeddings.
 - NOT filters and filtering on video-level attributes.
 - Auth, multiple tenants, deleting videos, and a re-processing UI.
+- **S3 cleanup of unfinished multipart uploads:** add a bucket lifecycle rule (`AbortIncompleteMultipartUpload` after about 1 day). If the browser closes mid-upload and never calls `/abort`, the uploaded parts otherwise stay in the bucket, invisible and still billed. A sweep for videos stuck in `uploading` should mark them `failed` too.
 
 ---
 
