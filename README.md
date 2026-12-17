@@ -140,16 +140,37 @@ Indexes:
 
 ## 4. Processing pipeline (worker)
 
-The pipeline is triggered when the API pushes `{videoId}` onto `vsearch:jobs`. The worker pops jobs with BRPOP. A failed job is retried up to 3 times, then moved to `vsearch:jobs:failed` and the video is set to `failed` with the error.
+One worker process takes one video at a time from the Redis queue and turns it into searchable 15 s segments. Code: `worker/src/vsearch_worker/` (`main.py` job loop, `pipeline.py` stages, `media.py` ffmpeg, `speech.py`, `caption.py`, `retry.py`).
 
-1. **Probe:** `ffprobe` for duration, streams and audio. Rejects unsupported files.
-2. **Window:** split into **15 s windows with a 5 s stride overlap** (configurable). Scene detection is not used because this footage has no cuts (see section 1).
-3. **Frames:** take 1 frame every 2 s per window, scaled to 512 px on the long side. The middle frame becomes the segment thumbnail and is uploaded to S3.
-4. **Speech gate and transcript:** run voice-activity detection on the window's audio. Only if speech is found, Gemini transcribes it. If the container already has a subtitle track, use that instead.
-5. **Caption and tags:** `gemini-3.5-flash` gets the window's frames plus any transcript. It returns structured JSON (enforced by a response schema): `{caption, environment[], action[], object[]}`.
-6. **Tag mapping:** map each raw tag to a canonical name, trying in order: exact name, then alias, then nearest tag-registry embedding in the same facet if similarity is at least τ. Anything still unmatched becomes a new `discovered` tag. Both the raw and the canonical tags are stored.
-7. **Embed:** `gemini-embedding-2` embeds `caption + tags + transcript` at `EMBED_DIM`.
-8. **Persist:** bulk-upsert segments (keyed by `videoId + start`, so re-running a job is safe), update `tags` stats, write `tagSummary`, set status to `ready`.
+```
+Redis job → 0 job loop → 1 download + probe → 2 windows → 3 frames → 4 speech/transcripts
+                                                                        │
+          7 save ← 6 embed segments ← 5 caption + tags + thumbnail (8 windows in parallel)
+```
+
+| Stage | What happens | Gemini calls |
+|---|---|---|
+| **0. Job loop** | `BRPOP vsearch:jobs` → status `processing`, `attempts` + 1. On failure the job is re-queued (status back to `uploaded`, error kept); after 3 attempts: status `failed`, job copied to `vsearch:jobs:failed`. Ctrl-C/SIGTERM finishes the current video first. | none |
+| **1. Download + probe** | Download the original from S3 to a temp dir; `ffprobe` for duration, size, fps, audio and subtitle streams. No video stream or no duration → `MediaError` → the job fails. | none |
+| **2. Windows** | Fixed 15 s windows starting every 10 s (5 s overlap). Stops at the first window reaching the end, which is cut to the exact duration; a final piece under 1 s is merged into the previous window. 4.mp4 (51.5 s) → 0–15, 10–25, 20–35, 30–45, 40–51.5. No scene detection: first-person footage has no cuts. | none |
+| **3. Frames** | One ffmpeg pass: a JPEG every 2 s, at most 512 px on the long side. Each window gets the 7–8 frames inside it. | none |
+| **4. Speech and transcripts** (before any captioning) | Whole audio track → 16 kHz mono. Per window, webrtcvad checks for voice (≥ 30 % and ≥ 2 s voiced). Only those windows are transcribed; Gemini also confirms the speech is intelligible and gives its language. Transcripts are kept only if one language covers ≥ 60 % of the video's speech windows (background chatter comes back as a different language each time). A subtitle track, if present, is used instead. | 1 per window with speech |
+| **5. Caption + tags + thumbnail** | One `gemini-3.5-flash` call per window with the frames, any transcript and the current vocabulary (top 150 tags per facet). Returns JSON `{caption, environment[≥1], action[≥1], object[]}`; missing fields are retried. Raw tags are mapped by the tag registry: exact name → alias → embedding similarity ≥ 0.92 (saved as an alias) → otherwise a new `discovered` tag. The frame nearest the window's middle is uploaded as the thumbnail. | 1 per window, plus 1 tag embedding call only for unseen tag words |
+| **6. Embed segments** | One text per segment: caption, one line per facet with its tags, transcript. Embedded with `gemini-embedding-2` (1536 dims, 64 texts per call, normalised). | ≈ 1 per 64 segments |
+| **7. Save** | Upsert segments by `(videoId, start)` (re-runs keep the same IDs), delete segments no longer produced, update the video (probe fields, `segmentCount`, `tagSummary`, `pipelineVersion`, status `ready`), recompute `segmentSeconds` and `videoCount` for every tag used now or before (always recomputed, never incremented). | none |
+
+Gemini API failures (429, 5xx, timeouts; each call times out after 60 s) are retried up to 6 times with exponential backoff (`retry.py`).
+
+**Example: 3.mp4, window 100–115 s**
+- Frames at 100, 102 … 114 s. Speech check: 35 % voiced, 5.2 s, so the window is transcribed: "Voy a limpiar la segunda" (Spanish, kept because the video's speech is mostly Spanish).
+- Caption call returns: *"A person rinses a black grill grate under the kitchen faucet. After turning off the water, they pick up a cleaning brush and a bottle of liquid soap."* with environment `kitchen`, action `rinses, picking up`, object `grill grate, faucet, brush, bottle`.
+- Tag mapping: "rinses" isn't a known name, so it's embedded, matched to `rinsing` (≥ 0.92) and saved as an alias; the rest match exactly.
+- Embedded text = caption + `environment: kitchen` / `action: picking up, rinsing` / `object: …` / `transcript: …`.
+- Saved as one segment with `rawTags` (Gemini's words), `tags` and `tagIds` (canonical), the embedding and the thumbnail key.
+
+**Cost:** 6 windows per video-minute → 6 caption calls, plus 1 transcription call per window with speech. Measured about 6 s of processing per video-minute; Gemini latency varies a lot.
+
+**Known limits:** no checkpointing (a failure late in a long video redoes every window on retry); a video disappears from search while it is being reprocessed; the whole original file and its audio are loaded (see the downscaling item in section 7); a video with speech in only one window always passes the language check.
 
 Every segment stores `pipelineVersion`, so a later backfill can find and redo segments made with an older model or prompt (see section 7).
 
@@ -163,6 +184,50 @@ POST /search
 { "filters": { "environment": ["kitchen"], "action": ["scrubbing", "washing"] },
   "q": "grill grate", "page": 1, "pageSize": 10 }
 ```
+
+### Step by step, with an example
+
+Example: the **kitchen** chip plus the text **"rinsing under the running tap"**, run on the 4 samples. Code: `api/src/vsearch_api/search.py`, `query_parser.py`.
+
+1. **Understand the request.**
+   - The kitchen chip is a strict rule: only kitchen footage can match.
+   - The text goes to Gemini once (`query_parser.py`), which spots known tags in it: `rinsing` and `faucet`. These are only ranking hints, never rules.
+2. **Find searchable videos.** `db.videos.find({status: "ready"})` gives 1.mp4, 2.mp4, 3.mp4 and 4.mp4.
+3. **Apply the chips.** The segment filter is
+   ```js
+   {$and: [{videoId: {$in: [ready ids]}}, {tagIds: {$in: [kitchenId]}}]}
+   ```
+   - Each chip facet adds one `tagIds` clause (OR inside a facet, AND across facets), all on the same segment.
+   - 27 segments pass, all from 3.mp4.
+4. **Check the meaning** (`$vectorSearch` on `segments_vector`, with the step 3 filter as its pre-filter).
+   - The whole sentence is embedded and compared with each segment's embedding. Segments scoring ≥ 0.76 match.
+   - 7 of the 27 match, e.g. 160–175 s (0.789) and 150–165 s (0.776); the lowest of the 27 scored 0.694.
+   - These 7 are the matched set.
+5. **Check the words** (`$search` on `segments_text`, same filter). A keyword (BM25) search over captions and transcripts finds 17 segments. It can only re-order the 7 matches, never add to them.
+6. **Order the matches.** Each match earns points from two ranked lists:
+   - its rank by meaning (step 4) and its rank by words (step 5), combined with reciprocal-rank fusion: `1/(60+rank)` from each list, scaled so first place in both scores 1.0;
+   - plus **0.3 × the share of the hint tags it carries**.
+
+   | Segment | Rank by meaning | Rank by words (among the 7) | Fused points | Hint tags (rinsing, faucet) | **Final** |
+   |---|---|---|---|---|---|
+   | 150–165 s | 2 | 1 | 0.992 | both, +0.30 | **1.292** |
+   | 210–225 s | 3 | 2 | 0.976 | both, +0.30 | 1.276 |
+   | 100–115 s | 6 | 4 | 0.939 | both, +0.30 | 1.239 |
+   | 130–145 s | 7 | 5 | 0.924 | both, +0.30 | 1.224 |
+   | 160–175 s | **1** | 3 | 0.984 | neither, +0 | 0.984 |
+
+   160–175 s had the closest meaning but carries neither hint tag, so it drops to fifth place. It stays in the results.
+7. **Count the hours** over all 7 matches, merging overlaps so no second is counted twice:
+   - 50–65 + 60–75 = 25 s; 100–115 = 15 s; 130–145 = 15 s; 150–165 + 160–175 = 25 s; 210–225 = 15 s
+   - total **95 s of matching footage, in 1 video of 267 s**.
+   - The same numbers are shown on every page.
+8. **Group and show.**
+   - Video score = best segment + 0.1 × the share of the video that matched: 1.292 + 0.1 × 95/267 = 1.327.
+   - Videos are paginated. Each shows its top 5 segments (caption, tags, thumbnail, time range), fetched with one `db.segments.find({_id: {$in: […]}})`.
+   - Video and thumbnail links are presigned S3 URLs, valid for 1 hour.
+
+- **Chips only, no text:** steps 4–6 are replaced by `db.segments.find(<step 3 filter>)`. Every returned segment matches, its score is the share of the chip tags it carries, and the hours are exact (no cut-off, no cap).
+- **Text only, no chips:** step 3 has only the ready-videos clause, so every segment of every video is checked by meaning.
 
 ### How a query is matched
 There are two kinds of tags (D17):
