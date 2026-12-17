@@ -50,3 +50,28 @@ def test_grouping_uses_best_segment_plus_coverage_and_metrics_merge_overlaps():
     assert m["videoCount"] == 2
     assert abs(m["segmentHours"] * 3600 - (25 + 15)) < 0.01  # not 15 + 15 + 15
     assert abs(m["videoHours"] * 3600 - 200) < 0.01
+
+
+def test_free_text_tags_only_boost_while_explicit_chips_filter():
+    from types import SimpleNamespace
+
+    from vsearch_api.query_parser import ParsedQuery
+    from vsearch_api.search import interpret
+
+    kitchen = SimpleNamespace(id=ObjectId(), name="kitchen")
+    stirring = SimpleNamespace(id=ObjectId(), name="stirring")
+    known = {(Facet.environment, "kitchen"): kitchen, (Facet.action, "mixing"): stirring}
+
+    class Registry:
+        def nearest(self, facet, name, min_sim):
+            t = known.get((facet, name))
+            return [(t, 1.0)] if t else []
+
+    parsed = ParsedQuery(filters={Facet.action: ["mixing"]}, residual="cement")
+    hard, soft, interp = interpret(
+        Registry(), {Facet.environment: ["kitchen"], Facet.object: ["zzz unknown"]}, parsed
+    )
+    assert hard == {Facet.environment: [kitchen.id]}  # chip -> hard filter
+    assert soft == {Facet.action: [stirring.id]}  # parsed "mixing" -> boost only
+    assert interp.boosts == {Facet.action: ["stirring"]}
+    assert interp.unmatched == ["zzz unknown"]  # searched semantically, not filtered

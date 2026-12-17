@@ -84,7 +84,8 @@ export interface SearchResponse {
   page: number;
   pageSize: number;
   total: number;
-  interpreted: { filters: Filters; residual: string };
+  /** filters = hard (chips); boosts = tags read from the free text, ranking only. */
+  interpreted: { filters: Filters; boosts?: Filters; residual: string };
   results: SearchResult[];
 }
 

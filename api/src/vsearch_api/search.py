@@ -3,11 +3,17 @@
 README section 5. The pure helpers (filter building, RRF, scoring, grouping, metrics)
 are separated from `run_search`, which talks to Mongo and Gemini.
 
+Two kinds of tags
+  * explicit filters (chips the user picked) are HARD: AND across facets, OR within a
+    facet, all in the same segment.
+  * tags Gemini extracts from the free text are SOFT: they never exclude a segment, they
+    only boost the ranking of segments that carry them (a wrong guess such as
+    "mixing" -> "stirring" must not hide the right video).
+
 Matched set
-  * tag filters only  -> every segment of a ready video that has, for each facet, at
-                         least one of the facet's (expanded) tag ids  [same segment]
-  * with residual text -> the above, further limited to segments whose vector score
-                         is >= VECTOR_MIN_SCORE
+  * no free text      -> every segment of a ready video passing the explicit filters
+  * with free text    -> the above, further limited to segments whose vector score for
+                         the full query is >= VECTOR_MIN_SCORE (at most VECTOR_LIMIT)
 Metrics are computed over the whole matched set; ranking/pagination are by video.
 """
 
@@ -42,9 +48,14 @@ TAG_EXPAND_MAX = 3
 # relevant multi-word pair and drops nearly all unrelated ones. Re-tune on the golden
 # queries once real segments exist (real segment text also includes tags/transcript).
 VECTOR_MIN_SCORE = 0.76
-VECTOR_NUM_CANDIDATES = 4000
-VECTOR_LIMIT = 1000
-TEXT_LIMIT = 1000
+# Hours for free-text queries count at most VECTOR_LIMIT segments (README section 5).
+# Atlas caps numCandidates at 10000.
+VECTOR_LIMIT = 5000
+VECTOR_NUM_CANDIDATES = 10000
+TEXT_LIMIT = 5000
+
+# Weight of soft (query-derived) tag matches added to the fused 0..1 score.
+SOFT_TAG_BOOST = 0.3
 
 RRF_K = 60
 COVERAGE_WEIGHT = 0.1
@@ -60,12 +71,15 @@ TagFilter = dict[Facet, list[ObjectId]]
 # ---------------------------------------------------------------------------------
 @dataclass
 class Interpretation:
-    filters: dict[Facet, list[str]] = field(default_factory=dict)  # canonical names
+    filters: dict[Facet, list[str]] = field(default_factory=dict)  # hard, canonical names
+    boosts: dict[Facet, list[str]] = field(default_factory=dict)  # soft, from free text
     residual: str = ""
+    unmatched: list[str] = field(default_factory=list)  # explicit names with no close tag
 
     def to_json(self) -> dict:
         return {
             "filters": {f.value: self.filters.get(f, []) for f in FACETS},
+            "boosts": {f.value: self.boosts.get(f, []) for f in FACETS},
             "residual": self.residual,
         }
 
@@ -77,6 +91,7 @@ class MatchedSeg:
     start: float
     end: float
     score: float = 0.0
+    tag_ids: list[ObjectId] = field(default_factory=list)
 
 
 @dataclass
@@ -189,27 +204,36 @@ def interpret(
     registry: TagRegistry,
     explicit: dict[Facet, list[str]],
     parsed: ParsedQuery | None,
-) -> tuple[TagFilter, Interpretation]:
-    names: dict[Facet, list[str]] = {f: list(explicit.get(f, [])) for f in FACETS}
-    residual_parts: list[str] = []
-    if parsed:
-        for f in FACETS:
-            names[f].extend(parsed.filters.get(f, []))
-        if parsed.residual.strip():
-            residual_parts.append(parsed.residual.strip())
+) -> tuple[TagFilter, TagFilter, Interpretation]:
+    """Returns (hard filter from explicit chips, soft boost from the free text, summary).
 
-    tag_filter: TagFilter = {}
+    An explicit name with no close tag joins the residual text, so a dynamic tag the
+    registry has never seen is still searched semantically. Unmapped words from the free
+    text need no such handling: the full query is embedded anyway."""
+    hard: TagFilter = {}
+    soft: TagFilter = {}
     interp = Interpretation()
+    residual_parts: list[str] = []
+    if parsed and parsed.residual.strip():
+        residual_parts.append(parsed.residual.strip())
+
     for f in FACETS:
-        if not names[f]:
-            continue
-        found, unmapped = resolve_names(registry, f, names[f])
-        if found:
-            tag_filter[f] = [tid for tid, _ in found]
-            interp.filters[f] = list(dict.fromkeys(n for _, n in found))
-        residual_parts.extend(unmapped)
+        names = explicit.get(f, [])
+        if names:
+            found, unmapped = resolve_names(registry, f, names)
+            if found:
+                hard[f] = [tid for tid, _ in found]
+                interp.filters[f] = list(dict.fromkeys(n for _, n in found))
+            residual_parts.extend(unmapped)
+            interp.unmatched.extend(unmapped)
+        parsed_names = parsed.filters.get(f, []) if parsed else []
+        if parsed_names:
+            found, _ = resolve_names(registry, f, parsed_names)
+            if found:
+                soft[f] = [tid for tid, _ in found]
+                interp.boosts[f] = list(dict.fromkeys(n for _, n in found))
     interp.residual = " ".join(dict.fromkeys(residual_parts))
-    return tag_filter, interp
+    return hard, soft, interp
 
 
 # ---------------------------------------------------------------------------------
@@ -241,15 +265,19 @@ async def _vector_matches(db: AsyncDatabase, residual: str, seg_filter: dict) ->
     ]
     out = []
     async for d in await db[SEGMENTS].aggregate(pipeline):
-        out.append(MatchedSeg(d["_id"], d["videoId"], d["start"], d["end"], d["score"]))
+        out.append(
+            MatchedSeg(
+                d["_id"], d["videoId"], d["start"], d["end"], d["score"], d.get("tagIds", [])
+            )
+        )
     return out
 
 
 async def _text_ranking(
-    db: AsyncDatabase, residual: str, ready_ids: list[ObjectId], tag_filter: TagFilter
+    db: AsyncDatabase, text: str, ready_ids: list[ObjectId], tag_filter: TagFilter
 ) -> list[ObjectId]:
     pipeline = [
-        build_text_search(residual, ready_ids, tag_filter),
+        build_text_search(text, ready_ids, tag_filter),
         {"$limit": TEXT_LIMIT},
         {"$project": {"_id": 1}},
     ]
@@ -288,29 +316,30 @@ async def run_search(
     if q:
         vocab = {f: [t.name for t in registry.all(f)] for f in FACETS}
         parsed = await asyncio.to_thread(parse_query, q, vocab)
-    tag_filter, interp = await asyncio.to_thread(interpret, registry, filters, parsed)
+    tag_filter, boost, interp = await asyncio.to_thread(interpret, registry, filters, parsed)
 
     ready = await _ready_videos(db)
     ready_ids = list(ready)
     durations = {vid: float(v.get("durationSec") or 0.0) for vid, v in ready.items()}
     seg_filter = build_segment_filter(ready_ids, tag_filter)
-    browse_all = not tag_filter and not interp.residual
+    # The full query plus any explicit filter names that matched no tag (dynamic tags the
+    # registry has never seen), which are searched semantically instead of filtered.
+    semantic_text = " ".join(dict.fromkeys(p for p in [q, *interp.unmatched] if p))
+    browse_all = not tag_filter and not semantic_text
 
     if not ready_ids:
         matched: list[MatchedSeg] = []
-    elif interp.residual:
-        # Embed the user's full query when there is one: leftover fragments ("laundry")
-        # embed poorly on their own, while tags already narrowed the set via the filter.
-        vector_text = q or interp.residual
+    elif semantic_text:
+        # Embed the full query: leftover fragments ("laundry") embed poorly on their own.
         vec, text_rank = await asyncio.gather(
-            _vector_matches(db, vector_text, seg_filter),
-            _text_ranking(db, interp.residual, ready_ids, tag_filter),
+            _vector_matches(db, semantic_text, seg_filter),
+            _text_ranking(db, semantic_text, ready_ids, tag_filter),
         )
         vec_rank = [s.id for s in sorted(vec, key=lambda s: -s.score)]
         allowed = set(vec_rank)
         fused = rrf([vec_rank, [sid for sid in text_rank if sid in allowed]])
         for s in vec:
-            s.score = fused.get(s.id, 0.0)
+            s.score = fused.get(s.id, 0.0) + SOFT_TAG_BOOST * tag_coverage(s.tag_ids, boost)
         matched = vec
     else:
         matched = await _tag_matches(db, seg_filter, tag_filter)

@@ -165,18 +165,26 @@ POST /search
 ```
 
 ### How a query is matched
-- **Tag rules:** AND across facets, OR within a facet. All tags must appear **in the same segment**. NOT is not supported in v1.
-- **Free text:**
-  1. Gemini parses `q` into extra facet tags (mapped to the registry) plus the leftover meaning in plain words.
-  2. The leftover text is embedded.
-  3. A segment matches if it has the required tags and, when there is leftover text, its vector similarity is at least a threshold. At most 2000 candidates are considered.
+There are two kinds of tags (D17):
 
-  The threshold is what gives semantic search a defined matched set, and that is what makes exact hours possible.
-- **Tags the user types that aren't in the registry:** expanded to the nearest registry tags. If none is close enough, the term becomes part of the leftover text.
+| | Explicit filters (chips the user picks) | Tags read from the free text |
+|---|---|---|
+| Effect | **Hard filter:** segments without them are excluded | **Soft boost:** they only raise the ranking of segments that carry them |
+| Rules | AND across facets, OR within a facet, all in the **same segment**. NOT is not supported in v1. | Never exclude anything |
+| Why | The user chose them; hours must be exact and explainable | Gemini maps loosely to the vocabulary ("mixing" → "stirring"), and one wrong guess would hide the right video |
+
+1. **Map filter names onto tags:** exact name or alias first, then the nearest registry tags (similarity ≥ 0.88, up to 3). A name with no close tag (a dynamic tag the registry has never seen) is searched semantically instead of being used as a filter.
+2. **Parse the free text:** one Gemini call (temperature 0, JSON schema, cached) turns `q` into facet tags, which become boosts, and a short leftover phrase, shown to the user.
+3. **Matched set:**
+   - **No free text:** every segment of a ready video that passes the explicit filters.
+   - **With free text:** the **full query** is embedded. Leftover fragments embed poorly on their own: "laundry" alone scores 0.65 against the right caption. A segment matches if it passes the explicit filters (a `$vectorSearch` pre-filter) and its vector score is **≥ 0.76**. Atlas reports cosine as (1+cos)/2, so this is cos ≈ 0.52.
+   - The cut-off is what gives semantic search a defined matched set, which makes the hours figure exact. It was chosen on hand-written captions (calibrating it is future work, section 7).
+4. **Result cap:** free-text queries consider at most **5,000 segments** (`$vectorSearch` limit; `numCandidates` 10,000, the Atlas maximum). **Hours for a free-text query therefore count at most 5,000 segments,** about 14 h of footage at a 10 s stride. Broader queries undercount. Tag-only queries have no cap.
 
 ### Ranking
-- Reciprocal-rank fusion of vector rank and text (BM25) rank, computed in the API. This avoids depending on `$rankFusion` server support.
-- Segments are grouped by video. Video score = best segment score + a small bonus for the share of the video that matches.
+- **Segment score:** reciprocal-rank fusion (k = 60) of the vector rank and the text (BM25 on caption and transcript) rank. Text matches only re-order the vector-matched set; they never add segments. Then **+0.3 × the share of the free-text tags the segment carries**. Fusion is computed in the API, which avoids depending on `$rankFusion` server support.
+- **Tag-only queries:** segment score = share of the requested tags the segment carries.
+- **Video score:** best segment score + 0.1 × the share of the video that matches.
 - Paginated by video. Each video card lists its top matching segments with timestamps.
 
 ### Metrics (whole matched set, not the current page)
@@ -188,6 +196,9 @@ POST /search
 ```json
 { "metrics": { "segmentHours": 1.42, "videoHours": 6.10, "videoCount": 4 },
   "page": 1, "pageSize": 10, "total": 4,
+  "interpreted": { "filters": { "environment": ["kitchen"], "action": [], "object": [] },
+                   "boosts":  { "environment": [], "action": ["rinsing"], "object": ["faucet"] },
+                   "residual": "under the running tap" },
   "results": [ { "video": { "id": "...", "filename": "3.mp4", "durationSec": 267, "url": "<presigned>" },
                  "score": 0.83,
                  "segments": [ { "start": 30, "end": 45, "score": 0.91, "caption": "...", "tags": {...}, "thumbUrl": "..." } ] } ] }
@@ -215,20 +226,44 @@ POST /search
 | D14 | **Vertex AI in project `<gcp-project>`, APAC regions** | Your decision; keeps data in region | AI Studio API key |
 | D15 | **Each model has its own location setting; embeddings on `global`** | `gemini-embedding-2` isn't served in asia-south1. Only text is sent to `global`. Keeps the multimodal upgrade path (D5). | `gemini-embedding-001` in asia-south1 (text-only; adding frame embeddings later would mean re-embedding everything) |
 | D16 | **New dedicated private S3 bucket** | Keeps project videos apart from company buckets; CORS limited to the local web origin | Reusing `<existing-shared-bucket>` under a prefix |
+| D17 | **Explicit filters are hard, tags read from free text are soft boosts** | Gemini maps query words to the nearest known tag ("mixing" → "stirring"). Used as a filter, one wrong guess removed the right video ("mixing cement at a construction site" returned nothing). As a boost it can only help ranking. | Parsed tags as hard filters (v0) |
+| D18 | **Free-text result cap 5,000 segments** | Bounds query cost. Hours for very broad free-text queries undercount beyond about 14 h of footage; tag-only queries are exact. | 1,000 (too low: about 3 h); paging through all vector results |
 
 ---
 
-## 7. Out of scope for v1 (designed for, not built)
+## 7. Future work (designed for, not built in v1)
 
-- **Re-tagging and new-tag workflow.** v1 already stores what this needs: `rawTags`, `pipelineVersion`, and the `discovered` tag status. Later work:
+### Search quality
+- **Calibrate the vector cut-off on labelled data.** 0.76 was picked on 8 hand-written captions; there is no labelled real data yet. Needs a labelled set (time ranges per query, like `docs/integration-test-spec.md` section 1, at a larger scale), then pick the cut-off that maximises F1 over the labelled ranges. Re-tune whenever `pipelineVersion` changes, and consider an adaptive cut-off (an absolute floor plus a margin below the best score), since short queries score lower.
+- **Hierarchical tags** (cleaning → scrubbing, washing, rinsing), so a broad word reaches its narrower tags without lowering the alias threshold.
+- **Second-stage reranker** (a cross-encoder or Gemini judging the top segments), and server-side `$rankFusion` once the cluster supports it.
+- **Lift the 5,000-segment cap** for free-text hours: page through vector results, or count exact hours offline for saved queries.
+- NOT filters and filtering on video-level attributes (duration, upload date, resolution).
+
+### Processing cost, size and speed
+- **Downscale and pre-process right after upload**, before analysis:
+  - transcode an **analysis copy** (e.g. 360p, low bitrate, H.264) plus **16 kHz mono audio**; the worker downloads and reads only these, never the original
+  - transcode a **web playback copy** (720p H.264 with `faststart`, or HLS) plus a poster frame, so browsers can play any upload codec (e.g. HEVC) and stream quickly
+  - move originals to a cheaper S3 storage class (Infrequent Access or Glacier) after processing
+  - expected savings: transfer and storage size, ffmpeg time, and Gemini image tokens (also send frames at low `media_resolution`)
+- **Skip near-duplicate frames** (static scenes) and merge windows whose frames barely change, to cut caption calls.
+- **Gemini Batch API** for non-urgent backfills, which is cheaper, and context caching for the shared prompt.
+- **Adaptive segmentation:** place window boundaries at content changes (change-points in frame embeddings) instead of every 10 s, and merge neighbouring windows with the same tags into longer "moments" for display.
+- **Workflow engine** (Temporal, Step Functions or similar) to scale each step (pre-process, windowing, transcription, captioning, embedding) separately, with per-step monitoring, retries and cost per video-hour.
+
+### Tags
+- **Re-tagging and new-tag workflow.** v1 already stores what this needs: `rawTags`, `pipelineVersion`, and the `discovered` tag status (see `docs/retagging-brainstorm.md`). Later work:
   - review and promote discovered tags, and merge duplicates
   - a backfill job that re-tags segments with an old `pipelineVersion`
   - re-mapping raw tags whenever a tag is merged or renamed
-- **Workflow engine** (Temporal, Step Functions or similar) to scale each step (windowing, transcription, captioning, embedding) separately, with per-step monitoring.
-- Native visual embeddings alongside caption embeddings.
-- NOT filters and filtering on video-level attributes.
-- Auth, multiple tenants, deleting videos, and a re-processing UI.
+- **Native visual embeddings** (frames embedded with `gemini-embedding-2` into the same vector space) alongside caption embeddings.
+- **Speech:** a per-video speech label and better single-window false positives; translate non-English transcripts so English queries can find them.
+
+### Product and operations
+- **Dataset export:** export the matched set of a query as a clip manifest (video, start, end, tags), and save queries as dataset snapshots with frozen hours. This is the main use for the hours metric.
+- Auth, multiple tenants, deleting videos, a re-processing UI.
 - **S3 cleanup of unfinished multipart uploads:** add a bucket lifecycle rule (`AbortIncompleteMultipartUpload` after about 1 day). If the browser closes mid-upload and never calls `/abort`, the uploaded parts otherwise stay in the bucket, invisible and still billed. A sweep for videos stuck in `uploading` should mark them `failed` too.
+- **Observability:** queue depth, per-step latency, Gemini error rates and cost per processed hour.
 
 ---
 

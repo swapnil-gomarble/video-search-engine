@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 import urllib3
 from bson import ObjectId
+from vsearch_api.search import COVERAGE_WEIGHT, SOFT_TAG_BOOST
 
 pytestmark = pytest.mark.integration
 
@@ -171,6 +172,23 @@ def env():
     _clear_caches()
 
 
+def _create_search_indexes_when_slots_free(db, timeout_sec: int = 300) -> None:
+    """The shared cluster caps search indexes per instance and deletes them asynchronously,
+    so a run right after the previous teardown can briefly find no free slot. Retry."""
+    from pymongo.errors import OperationFailure
+    from vsearch_common import setup_db
+
+    deadline = time.time() + timeout_sec
+    while True:
+        try:
+            setup_db.ensure_search_indexes(db)
+            return
+        except OperationFailure as e:
+            if "maximum number of FTS indexes" not in str(e) or time.time() > deadline:
+                raise
+            time.sleep(10)
+
+
 @pytest.fixture(scope="module")
 def seeded(env):
     """Fresh test DB with indexes, seed tags and the SEED videos/segments."""
@@ -183,7 +201,7 @@ def seeded(env):
     _reset(db)  # the Atlas user may not dropDatabase; collections are enough
     setup_db.ensure_regular_indexes(db)
     setup_db.seed_tags(db)
-    setup_db.ensure_search_indexes(db)
+    _create_search_indexes_when_slots_free(db)
     setup_db.wait_for_search_indexes(db, timeout_sec=600)
 
     tag_ids = {
@@ -540,10 +558,13 @@ def test_free_text_ranks_relevant_video_first(api, seeded):
     res = api.post("/search", {"q": "someone folding laundry"})
     assert video_names(res, seeded)[0] == "B"
     interp = res["interpreted"]
-    assert "folding" in interp["filters"]["action"] or "fold" in interp["residual"], interp
+    # Tags read from free text only boost ranking; they are never hard filters (D17).
+    assert interp["filters"]["action"] == [], interp
+    assert "folding" in interp["boosts"]["action"], interp
     top = res["results"][0]["segments"][0]
     assert top["start"] in (0, 10) and top["caption"]
-    assert 0 < res["results"][0]["score"] <= 1.1
+    # fused rank score <= 1, plus soft tag boost and the video coverage bonus
+    assert 0 < res["results"][0]["score"] <= 1 + SOFT_TAG_BOOST + COVERAGE_WEIGHT
 
 
 def test_free_text_combined_with_filter(api, seeded):
