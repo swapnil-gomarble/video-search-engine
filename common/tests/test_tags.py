@@ -1,7 +1,6 @@
 import numpy as np
 from bson import ObjectId
 from pymongo.errors import DuplicateKeyError
-
 from vsearch_common.models import Facet, Tag, TagStatus
 from vsearch_common.tags import TagRegistry, best_match, normalize_tag
 
@@ -16,9 +15,7 @@ class FakeColl:
         return list(self.docs)
 
     def find_one(self, q, proj=None):
-        return next(
-            (d for d in self.docs if all(d.get(k) == v for k, v in q.items())), None
-        )
+        return next((d for d in self.docs if all(d.get(k) == v for k, v in q.items())), None)
 
     def insert_one(self, doc):
         if self.find_one({"facet": doc["facet"], "name": doc["name"]}):

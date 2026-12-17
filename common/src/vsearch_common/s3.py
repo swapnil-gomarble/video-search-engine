@@ -25,4 +25,4 @@ def video_key(video_id: str, filename: str) -> str:
 
 
 def thumb_key(video_id: str, start: float) -> str:
-    return f"thumbs/{video_id}/{int(round(start * 1000)):010d}.jpg"
+    return f"thumbs/{video_id}/{round(start * 1000):010d}.jpg"

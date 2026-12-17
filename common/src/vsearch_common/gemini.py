@@ -1,7 +1,7 @@
 """Vertex AI Gemini clients. Captioning and embedding run in different locations (D15):
 gemini-embedding-2 is not served in asia-south1, so embeddings use `global`."""
 
-from functools import lru_cache
+import threading
 
 import numpy as np
 from google import genai
@@ -13,16 +13,28 @@ from .config import get_settings
 EMBED_BATCH = 64
 
 
-@lru_cache
+# lru_cache is not atomic: threads calling for the first time at once each build a client,
+# and the losers get garbage-collected (closed) while still in use. Build under a lock.
+_client_lock = threading.Lock()
+_clients: dict[str, genai.Client] = {}
+
+
+def _client(location: str) -> genai.Client:
+    with _client_lock:
+        if location not in _clients:
+            s = get_settings()
+            _clients[location] = genai.Client(
+                vertexai=True, project=s.gcp_project, location=location
+            )
+        return _clients[location]
+
+
 def caption_client() -> genai.Client:
-    s = get_settings()
-    return genai.Client(vertexai=True, project=s.gcp_project, location=s.caption_location)
+    return _client(get_settings().caption_location)
 
 
-@lru_cache
 def embed_client() -> genai.Client:
-    s = get_settings()
-    return genai.Client(vertexai=True, project=s.gcp_project, location=s.embed_location)
+    return _client(get_settings().embed_location)
 
 
 def _embed(texts: list[str], task_type: str) -> np.ndarray:
@@ -39,9 +51,7 @@ def _embed(texts: list[str], task_type: str) -> np.ndarray:
             # parts of ONE input and returns a single embedding. Wrap each text in its own
             # Content to get one embedding per text.
             contents=[types.Content(parts=[types.Part(text=t)]) for t in batch],
-            config=types.EmbedContentConfig(
-                output_dimensionality=s.embed_dim, task_type=task_type
-            ),
+            config=types.EmbedContentConfig(output_dimensionality=s.embed_dim, task_type=task_type),
         )
         if len(resp.embeddings) != len(batch):
             raise RuntimeError(

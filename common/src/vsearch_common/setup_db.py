@@ -25,18 +25,59 @@ from .tags import normalize_tag, tag_embed_text
 
 SEED_TAGS: dict[Facet, list[str]] = {
     Facet.environment: [
-        "kitchen", "bedroom", "bathroom", "living room", "dining room", "laundry room",
-        "garage", "workshop", "office", "garden", "outdoor", "store",
+        "kitchen",
+        "bedroom",
+        "bathroom",
+        "living room",
+        "dining room",
+        "laundry room",
+        "garage",
+        "workshop",
+        "office",
+        "garden",
+        "outdoor",
+        "store",
     ],
     Facet.action: [
-        "folding", "scrubbing", "washing", "rinsing", "wiping", "sweeping", "cutting",
-        "cooking", "stirring", "pouring", "ironing", "sorting", "organizing", "carrying",
-        "opening", "closing", "picking up", "placing",
+        "folding",
+        "scrubbing",
+        "washing",
+        "rinsing",
+        "wiping",
+        "sweeping",
+        "cutting",
+        "cooking",
+        "stirring",
+        "pouring",
+        "ironing",
+        "sorting",
+        "organizing",
+        "carrying",
+        "opening",
+        "closing",
+        "picking up",
+        "placing",
     ],
     Facet.object: [
-        "clothes", "towel", "bedsheet", "pillow", "bed", "grill grate", "sink", "dishes",
-        "brush", "sponge", "tongs", "knife", "cutting board", "pan", "pot", "broom",
-        "table", "bottle", "faucet",
+        "clothes",
+        "towel",
+        "bedsheet",
+        "pillow",
+        "bed",
+        "grill grate",
+        "sink",
+        "dishes",
+        "brush",
+        "sponge",
+        "tongs",
+        "knife",
+        "cutting board",
+        "pan",
+        "pot",
+        "broom",
+        "table",
+        "bottle",
+        "faucet",
     ],
 }
 
@@ -90,9 +131,7 @@ def seed_tags(db: Database) -> int:
         return 0
     vecs = embed_tags([tag_embed_text(f, n) for f, n in new])
     docs = [
-        Tag(facet=f, name=n, embedding=v.tolist(), status=TagStatus.seed).model_dump(
-            by_alias=True
-        )
+        Tag(facet=f, name=n, embedding=v.tolist(), status=TagStatus.seed).model_dump(by_alias=True)
         for (f, n), v in zip(new, vecs, strict=True)
     ]
     db[TAGS].insert_many(docs)
