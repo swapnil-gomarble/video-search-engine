@@ -235,6 +235,7 @@ There are two kinds of tags (D17):
 
 ### Search quality
 - **Calibrate the vector cut-off on labelled data.** 0.76 was picked on 8 hand-written captions; there is no labelled real data yet. Needs a labelled set (time ranges per query, like `docs/integration-test-spec.md` section 1, at a larger scale), then pick the cut-off that maximises F1 over the labelled ranges. Re-tune whenever `pipelineVersion` changes, and consider an adaptive cut-off (an absolute floor plus a margin below the best score), since short queries score lower.
+- **Opt-in "include related tags" for filter chips.** When switched on, a chip also brings in its neighbouring tags in the vocabulary (tag-to-tag embedding similarity around 0.85, e.g. "washing" also brings in "rinsing"), and the UI lists what was added ("also includes: rinsing"). Matching stays exact on that expanded tag list, so hours stay exact and explainable. Chips are deliberately not matched against segments by embedding similarity: that would make filter hours depend on an uncalibrated cut-off.
 - **Hierarchical tags** (cleaning → scrubbing, washing, rinsing), so a broad word reaches its narrower tags without lowering the alias threshold.
 - **Second-stage reranker** (a cross-encoder or Gemini judging the top segments), and server-side `$rankFusion` once the cluster supports it.
 - **Lift the 5,000-segment cap** for free-text hours: page through vector results, or count exact hours offline for saved queries.
