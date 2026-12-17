@@ -13,6 +13,8 @@ import redis
 from .config import get_settings
 from .models import Job
 
+BLOCKING_POP_MAX_SEC = 30
+
 
 def jobs_key() -> str:
     return f"{get_settings().redis_prefix}jobs"
@@ -24,7 +26,15 @@ def failed_key() -> str:
 
 @lru_cache
 def get_redis() -> redis.Redis:
-    return redis.Redis.from_url(get_settings().redis_url, decode_responses=True)
+    # The socket read timeout must exceed any BRPOP wait, or an idle blocking pop raises
+    # TimeoutError instead of returning None.
+    return redis.Redis.from_url(
+        get_settings().redis_url,
+        decode_responses=True,
+        socket_timeout=BLOCKING_POP_MAX_SEC + 10,
+        socket_connect_timeout=5,
+        health_check_interval=30,
+    )
 
 
 def enqueue(job: Job, r: redis.Redis | None = None) -> None:
@@ -32,7 +42,9 @@ def enqueue(job: Job, r: redis.Redis | None = None) -> None:
 
 
 def dequeue(timeout_sec: int = 5, r: redis.Redis | None = None) -> Job | None:
-    """Block up to timeout_sec for the next job; None on timeout."""
+    """Block up to timeout_sec (capped at BLOCKING_POP_MAX_SEC) for the next job; None on
+    timeout."""
+    timeout_sec = min(timeout_sec, BLOCKING_POP_MAX_SEC)
     item = (r or get_redis()).brpop([jobs_key()], timeout=timeout_sec)
     if item is None:
         return None
