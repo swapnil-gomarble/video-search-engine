@@ -8,13 +8,18 @@ from vsearch_common.s3 import get_s3, video_key
 
 from .settings import get_api_settings
 
-_UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
+_UNSAFE = re.compile(r"[^A-Za-z0-9-]+")
 
 
 def safe_filename(name: str) -> str:
+    """S3-safe file name: 'my clip (1).MP4' -> 'my_clip_1.mp4'."""
     base = name.replace("\\", "/").rsplit("/", 1)[-1]
-    cleaned = _UNSAFE.sub("_", base).strip("._") or "video"
-    return cleaned[:200]
+    stem, dot, ext = base.rpartition(".")
+    if not dot:
+        stem, ext = base, ""
+    stem = _UNSAFE.sub("_", stem).strip("_")[:190] or "video"
+    ext = _UNSAFE.sub("", ext).lower()[:10]
+    return f"{stem}.{ext}" if ext else stem
 
 
 def new_video_key(video_id: str, filename: str) -> str:
