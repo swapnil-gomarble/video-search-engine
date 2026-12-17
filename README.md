@@ -203,7 +203,7 @@ Example: the **kitchen** chip plus the text **"rinsing under the running tap"**,
    - The whole sentence is embedded and compared with each segment's embedding. Segments scoring ≥ 0.76 match.
    - 7 of the 27 match, e.g. 160–175 s (0.789) and 150–165 s (0.776); the lowest of the 27 scored 0.694.
    - These 7 are the matched set.
-5. **Check the words** (`$search` on `segments_text`, same filter). A keyword (BM25) search over captions and transcripts finds 17 segments. It can only re-order the 7 matches, never add to them.
+5. **Check the words** (`$search` on `segments_text`, same filter). A keyword (BM25) search over captions and transcripts finds 17 segments, which re-order the 7 matches. A second keyword search requires **every** query word (after stemming and stop words) and adds any segment it finds that step 4 missed; here it adds none.
 6. **Order the matches.** Each match earns points from two ranked lists:
    - its rank by meaning (step 4) and its rank by words (step 5), combined with reciprocal-rank fusion: `1/(60+rank)` from each list, scaled so first place in both scores 1.0;
    - plus **0.3 × the share of the hint tags it carries**.
@@ -244,10 +244,11 @@ There are two kinds of tags (D17):
    - **No free text:** every segment of a ready video that passes the explicit filters.
    - **With free text:** the **full query** is embedded. Leftover fragments embed poorly on their own: "laundry" alone scores 0.65 against the right caption. A segment matches if it passes the explicit filters (a `$vectorSearch` pre-filter) and its vector score is **≥ 0.76**. Atlas reports cosine as (1+cos)/2, so this is cos ≈ 0.52.
    - The cut-off is what gives semantic search a defined matched set, which makes the hours figure exact. It was chosen on hand-written captions (calibrating it is future work, section 7).
+   - **Plus every segment whose caption or transcript contains every query word** (Atlas Search `matchCriteria: "all"`, `lucene.english`, same pre-filter, at most 5,000). Short queries embed weakly: "yellow sponge" scored 0.752 against a caption containing exactly those words, just under the cut-off (D19). These segments count in the hours like any other match.
 4. **Result cap:** free-text queries consider at most **5,000 segments** (`$vectorSearch` limit; `numCandidates` 10,000, the Atlas maximum). **Hours for a free-text query therefore count at most 5,000 segments,** about 14 h of footage at a 10 s stride. Broader queries undercount. Tag-only queries have no cap.
 
 ### Ranking
-- **Segment score:** reciprocal-rank fusion (k = 60) of the vector rank and the text (BM25 on caption and transcript) rank. Text matches only re-order the vector-matched set; they never add segments. Then **+0.3 × the share of the free-text tags the segment carries**. Fusion is computed in the API, which avoids depending on `$rankFusion` server support.
+- **Segment score:** reciprocal-rank fusion (k = 60) of the vector rank and the text (BM25 on caption and transcript) rank, over the matched set. A segment added only by the every-word keyword match has no vector rank, so it scores from its text rank alone and sits below segments that match by meaning too. Then **+0.3 × the share of the free-text tags the segment carries**. Fusion is computed in the API, which avoids depending on `$rankFusion` server support.
 - **Tag-only queries:** segment score = share of the requested tags the segment carries.
 - **Video score:** best segment score + 0.1 × the share of the video that matches.
 - Paginated by video. Each video card lists its top matching segments with timestamps.
@@ -293,6 +294,7 @@ There are two kinds of tags (D17):
 | D16 | **New dedicated private S3 bucket** | Keeps project videos apart from company buckets; CORS limited to the local web origin | Reusing `<existing-shared-bucket>` under a prefix |
 | D17 | **Explicit filters are hard, tags read from free text are soft boosts** | Gemini maps query words to the nearest known tag ("mixing" → "stirring"). Used as a filter, one wrong guess removed the right video ("mixing cement at a construction site" returned nothing). As a boost it can only help ranking. | Parsed tags as hard filters (v0) |
 | D18 | **Free-text result cap 5,000 segments** | Bounds query cost. Hours for very broad free-text queries undercount beyond about 14 h of footage; tag-only queries are exact. | 1,000 (too low: about 3 h); paging through all vector results |
+| D19 | **Free-text matched set = vector score ≥ 0.76 OR every query word in the caption/transcript** | Short queries embed weakly: "yellow sponge" (0.752) and "white bowl" (0.744) missed the cut-off and returned nothing although a caption contained exactly those words. Requiring every word keeps keyword hits precise. | Lowering the cut-off to about 0.73 (adds loosely related segments to every query); exact phrase match (misses reordered words) |
 
 ---
 
@@ -301,6 +303,7 @@ There are two kinds of tags (D17):
 ### Search quality
 - **Calibrate the vector cut-off on labelled data.** 0.76 was picked on 8 hand-written captions; there is no labelled real data yet. Needs a labelled set (time ranges per query, like `docs/integration-test-spec.md` section 1, at a larger scale), then pick the cut-off that maximises F1 over the labelled ranges. Re-tune whenever `pipelineVersion` changes, and consider an adaptive cut-off (an absolute floor plus a margin below the best score), since short queries score lower.
 - **Opt-in "include related tags" for filter chips.** When switched on, a chip also brings in its neighbouring tags in the vocabulary (tag-to-tag embedding similarity around 0.85, e.g. "washing" also brings in "rinsing"), and the UI lists what was added ("also includes: rinsing"). Matching stays exact on that expanded tag list, so hours stay exact and explainable. Chips are deliberately not matched against segments by embedding similarity: that would make filter hours depend on an uncalibrated cut-off.
+- **Send Gemini only the relevant tags.** Both prompts (query parsing and captioning) list known tags, capped at 150 per facet. Past that cap some tags are never offered: today the query parser takes the first 150 in database order, so newer tags are the ones dropped. Instead, first find the ~30 tags per facet closest in meaning to the query (or to the window's draft caption), using the tag embeddings already stored in `tags`, and send only those. The prompt stays short however many tags exist, and every tag stays reachable.
 - **Hierarchical tags** (cleaning → scrubbing, washing, rinsing), so a broad word reaches its narrower tags without lowering the alias threshold.
 - **Second-stage reranker** (a cross-encoder or Gemini judging the top segments), and server-side `$rankFusion` once the cluster supports it.
 - **Lift the 5,000-segment cap** for free-text hours: page through vector results, or count exact hours offline for saved queries.
